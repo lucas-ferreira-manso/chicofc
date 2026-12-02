@@ -14,6 +14,7 @@ import type { Attendance } from '../types'
 import Header from '../components/layout/Header'
 import { useLockBodyScroll } from '../lib/useLockBodyScroll'
 import { MAX_GAME_PLAYERS as MAX_PLAYERS, GameFullError, assertGameHasSpot } from '../lib/gameCapacity'
+import { fetchCaixinhaConfig } from '../lib/caixinhaConfig'
 
 const SERVER_URL = 'https://chicofc-server.onrender.com'
 
@@ -366,11 +367,7 @@ export default function GamesPage() {
 
   const { data: gameConfig } = useQuery({
     queryKey: ['caixinha-config'],
-    queryFn: async () => {
-      const snap = await getDoc(doc(db, 'config', 'caixinha'))
-      if (!snap.exists()) return { avulsoValue: 22 }
-      return { avulsoValue: snap.data().avulsoValue ?? 22 }
-    },
+    queryFn: fetchCaixinhaConfig,
     staleTime: 1000 * 60 * 10
   })
   const avulsoJogoValue = gameConfig?.avulsoValue ?? 22
