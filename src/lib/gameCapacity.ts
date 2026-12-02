@@ -29,3 +29,11 @@ export class GameFullError extends Error {
 export async function assertGameHasSpot(gameId: string): Promise<void> {
   if (await fetchOccupiedSpots(gameId) >= MAX_GAME_PLAYERS) throw new GameFullError()
 }
+
+// Conferência DEPOIS de gravar: assertGameHasSpot sozinho deixa duas pessoas pegarem a
+// última vaga ao mesmo tempo. Quem acabou de entrar chama isto; se a lista passou de
+// MAX_GAME_PLAYERS, desfaz o próprio registro. Numa corrida os dois desfazem e tentam de
+// novo — a lista nunca fica acima do limite.
+export async function isOverCapacity(gameId: string): Promise<boolean> {
+  return await fetchOccupiedSpots(gameId) > MAX_GAME_PLAYERS
+}
