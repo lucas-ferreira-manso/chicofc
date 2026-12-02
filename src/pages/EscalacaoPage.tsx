@@ -1,15 +1,17 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { collection, getDocs, query, where, doc, setDoc, getDoc, addDoc } from 'firebase/firestore'
+import { collection, getDocs, query, where, doc, setDoc, getDoc } from 'firebase/firestore'
 import { db } from '../lib/firebase'
 import { useAuthStore } from '../store/authStore'
 import { useNavigate } from 'react-router-dom'
-import { CaretLeft, ShareNetwork, X } from '@phosphor-icons/react'
+import { CaretLeft, ShareNetwork } from '@phosphor-icons/react'
 import { useRef } from 'react'
-import { format, isWednesday, nextWednesday, startOfDay, isAfter } from 'date-fns'
+import { format, isWednesday, nextWednesday, startOfDay } from 'date-fns'
 import { toast } from 'sonner'
 import type { Profile } from '../types'
-import { MAX_GAME_PLAYERS, GameFullError, assertGameHasSpot, fetchOccupiedSpots } from '../lib/gameCapacity'
+import { MAX_GAME_PLAYERS, GameFullError, fetchOccupiedSpots } from '../lib/gameCapacity'
+import { isAvulsoWindowOpen, addTempAvulso } from '../lib/tempAvulso'
+import AvulsoTempSheet from '../components/AvulsoTempSheet'
 
 const MIN_PLAYERS = 6
 const MAX_PLAYERS = 8
@@ -21,30 +23,6 @@ function getNextWednesdayDate(): Date {
 
 function getNextWednesdayId(): string {
   return format(getNextWednesdayDate(), 'yyyy-MM-dd')
-}
-
-// Mesma janela do avulso temporário na Lista de Presença — terça 16h até quarta 21h20
-function getTuesdayAt16h(gameDate: Date): Date {
-  const tuesday = new Date(gameDate)
-  tuesday.setDate(gameDate.getDate() - 1)
-  tuesday.setHours(16, 0, 0, 0)
-  return tuesday
-}
-
-function getWednesdayAt2120h(gameDate: Date): Date {
-  const wednesday = new Date(gameDate)
-  wednesday.setHours(21, 20, 0, 0)
-  return wednesday
-}
-
-// Janela do "+ Avulso Temp": terça 16h → quarta 21h20. Sem teto de confirmados —
-// o CTA fica disponível para todo confirmado (e para o admin) durante a janela.
-function isAvulsoWindowOpen(gameDate: Date): boolean {
-  const now = new Date()
-  return (
-    isAfter(now, getTuesdayAt16h(gameDate)) &&
-    !isAfter(now, getWednesdayAt2120h(gameDate))
-  )
 }
 
 function getInitials(name: string): string {
@@ -130,7 +108,6 @@ export default function EscalacaoPage() {
   const [loaded, setLoaded] = useState(false)
   const [sharing, setSharing] = useState(false)
   const [showAvulsoSheet, setShowAvulsoSheet] = useState(false)
-  const [avulsoName, setAvulsoName] = useState('')
   const shareCardRef = useRef<HTMLDivElement>(null)
 
   const { data: players = [], isSuccess: playersLoaded } = useQuery({
@@ -191,21 +168,15 @@ export default function EscalacaoPage() {
   const isFull = occupiedSpots >= MAX_GAME_PLAYERS
 
   const addAvulso = useMutation({
-    mutationFn: async () => {
-      const userName = (user as any)?.name || (user as any)?.email || 'Usuário'
-      await assertGameHasSpot(gameId)
-      await addDoc(collection(db, 'avulsos_temp'), {
-        name: avulsoName.trim(),
-        addedBy: user!.id,
-        addedByName: userName,
-        gameId,
-        createdAt: new Date().toISOString()
-      })
-    },
+    mutationFn: (name: string) => addTempAvulso({
+      gameId,
+      name,
+      addedBy: user!.id,
+      addedByName: user!.name || user!.email || 'Usuário'
+    }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['confirmed', gameId] })
       qc.invalidateQueries({ queryKey: ['occupied-spots', gameId] })
-      setAvulsoName('')
       setShowAvulsoSheet(false)
       toast.success('Avulso temporário adicionado! Já dá pra escalar.')
     },
@@ -405,16 +376,15 @@ export default function EscalacaoPage() {
           )
         })}
 
-        {isAdmin && avulsoWindowOpen && (
+        {isAdmin && avulsoWindowOpen && !isFull && (
           <button onClick={() => setShowAvulsoSheet(true)}
-            disabled={isFull}
-            className="w-full flex items-center justify-center gap-2 px-4 py-4 rounded-3xl transition-all active:scale-[0.99] disabled:opacity-40"
+            className="w-full flex items-center justify-center gap-2 px-4 py-4 rounded-3xl transition-all active:scale-[0.99]"
             style={{
               background: 'var(--btn-secondary-bg)', color: 'var(--btn-secondary-fg)',
               border: '1.5px dashed var(--btn-secondary-fg)',
               fontFamily: 'var(--font-primary)', fontSize: 'var(--font-size-16)', fontWeight: 500
             }}>
-            {isFull ? `Lista cheia (${MAX_GAME_PLAYERS}/${MAX_GAME_PLAYERS})` : '+ Avulso Temp'}
+            + Avulso Temp
           </button>
         )}
       </div>
@@ -440,50 +410,11 @@ export default function EscalacaoPage() {
 
       {/* Bottom sheet — Avulso Temporário */}
       {showAvulsoSheet && (
-        <>
-          <div onClick={() => { setShowAvulsoSheet(false); setAvulsoName('') }}
-            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 60 }} />
-          <div style={{
-            position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 70,
-            background: 'var(--color-bg)', borderRadius: '24px 24px 0 0',
-            padding: '24px 24px 40px', display: 'flex', flexDirection: 'column', gap: 24
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 16, color: 'var(--color-fg-primary)' }}>
-                Adicionar Avulso Temporário
-              </p>
-              <button onClick={() => { setShowAvulsoSheet(false); setAvulsoName('') }}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center' }}>
-                <X size={20} color="var(--color-fg-secondary)" />
-              </button>
-            </div>
-            <input
-              type="text"
-              placeholder="Nome do jogador"
-              value={avulsoName}
-              onChange={e => setAvulsoName(e.target.value)}
-              style={{
-                width: '100%', height: 56, borderRadius: 9999,
-                background: 'var(--color-surface-primary)', border: 'none',
-                padding: '0 24px', fontFamily: 'var(--font-primary)', fontSize: 16,
-                color: 'var(--color-fg-primary)', outline: 'none', boxSizing: 'border-box'
-              }}
-            />
-            <button
-              onClick={() => addAvulso.mutate()}
-              disabled={!avulsoName.trim() || addAvulso.isPending || isFull}
-              className="transition-all active:scale-95 disabled:opacity-40"
-              style={{
-                width: '100%', height: 56, borderRadius: 9999,
-                background: avulsoName.trim() ? 'var(--btn-primary-bg)' : 'var(--color-surface-secondary)',
-                color: avulsoName.trim() ? 'var(--btn-primary-fg)' : 'var(--color-fg-secondary)',
-                fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 16,
-                border: 'none', cursor: avulsoName.trim() ? 'pointer' : 'default'
-              }}>
-              {addAvulso.isPending ? 'Adicionando...' : 'Adicionar'}
-            </button>
-          </div>
-        </>
+        <AvulsoTempSheet
+          onClose={() => setShowAvulsoSheet(false)}
+          onSubmit={name => addAvulso.mutate(name)}
+          isPending={addAvulso.isPending}
+        />
       )}
     </div>
   )

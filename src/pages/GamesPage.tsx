@@ -13,8 +13,10 @@ import { useNavigate } from 'react-router-dom'
 import type { Attendance } from '../types'
 import Header from '../components/layout/Header'
 import { useLockBodyScroll } from '../lib/useLockBodyScroll'
-import { MAX_GAME_PLAYERS as MAX_PLAYERS, GameFullError, assertGameHasSpot } from '../lib/gameCapacity'
+import { MAX_GAME_PLAYERS as MAX_PLAYERS, GameFullError, assertGameHasSpot, isOverCapacity } from '../lib/gameCapacity'
 import { fetchCaixinhaConfig } from '../lib/caixinhaConfig'
+import { type TempAvulso, isAvulsoWindowOpen, addTempAvulso, removeTempAvulso, TempAvulsoEscaladoError, tempAvulsoLineupId } from '../lib/tempAvulso'
+import AvulsoTempSheet from '../components/AvulsoTempSheet'
 
 const SERVER_URL = 'https://chicofc-server.onrender.com'
 
@@ -88,44 +90,10 @@ async function fetchLineup(gameId: string): Promise<{ blue: string[]; black: str
   return snap.data() as { blue: string[]; black: string[] }
 }
 
-interface TempAvulso {
-  id: string
-  name: string
-  addedBy: string
-  addedByName: string
-  gameId: string
-  createdAt: string
-}
-
-function getTuesdayAt16h(gameDate: Date): Date {
-  const tuesday = new Date(gameDate)
-  tuesday.setDate(gameDate.getDate() - 1)
-  tuesday.setHours(16, 0, 0, 0)
-  return tuesday
-}
-
 function getWednesdayAt21h(gameDate: Date): Date {
   const wednesday = new Date(gameDate)
   wednesday.setHours(21, 0, 0, 0)
   return wednesday
-}
-
-// Avulso temporário fica disponível 20min a mais que o resto da lista —
-// é o recurso pra repor alguém em cima da hora, então fecha mais perto do jogo (21h20)
-function getWednesdayAt2120h(gameDate: Date): Date {
-  const wednesday = new Date(gameDate)
-  wednesday.setHours(21, 20, 0, 0)
-  return wednesday
-}
-
-// Janela do "+ Avulso Temp": terça 16h → quarta 21h20. Sem teto de confirmados —
-// o CTA fica disponível para todo confirmado (e para o admin) durante a janela.
-function isAvulsoWindowOpen(gameDate: Date): boolean {
-  const now = new Date()
-  return (
-    isAfter(now, getTuesdayAt16h(gameDate)) &&
-    !isAfter(now, getWednesdayAt2120h(gameDate))
-  )
 }
 
 async function fetchTempAvulsos(gameId: string): Promise<TempAvulso[]> {
@@ -221,7 +189,6 @@ export default function GamesPage() {
   const [activeTeam, setActiveTeam] = useState<'blue' | 'black'>('blue')
   const [sharing, setSharing] = useState(false)
   const [showAvulsoSheet, setShowAvulsoSheet] = useState(false)
-  const [avulsoName, setAvulsoName] = useState('')
   const [selectedTempAvulso, setSelectedTempAvulso] = useState<TempAvulso | null>(null)
   const [confirmRemoveAttendance, setConfirmRemoveAttendance] = useState<Attendance | null>(null)
   const [showDeclineSheet, setShowDeclineSheet] = useState(false)
@@ -388,7 +355,7 @@ export default function GamesPage() {
   const avulsoWindowOpen = isAvulsoWindowOpen(gameDate)
   // Lista completa (16) → ninguém mais confirma nem adiciona avulso temp
   const canAddAvulso = avulsoWindowOpen && !isFull
-  const showAvulsoBtn = amConfirmed && avulsoWindowOpen
+  const showAvulsoBtn = amConfirmed && canAddAvulso
 
   const closeTime = getWednesdayAt21h(gameDate)
   const listaClosed = isAfter(new Date(), closeTime)
@@ -413,7 +380,7 @@ export default function GamesPage() {
   const myTeam = lineup.blue.includes(user?.id ?? '') ? 'blue' : lineup.black.includes(user?.id ?? '') ? 'black' : null
 
   // Times já escalados → admin pode convidar avulso direto da home, mesmo sem ter confirmado presença
-  const showAvulsoBtnLineup = isAdmin && hasLineup && avulsoWindowOpen
+  const showAvulsoBtnLineup = isAdmin && hasLineup && canAddAvulso
 
   // Confirmados (e avulsos temp) que ainda não estão em nenhum dos dois times —
   // ex: confirmaram depois que a escalação já foi salva
@@ -439,7 +406,13 @@ export default function GamesPage() {
       if (freshAttendance?.status === 'confirmed') return
 
       // Quem está na espera já ocupa vaga; qualquer outro precisa de vaga livre
-      if (freshAttendance?.status !== 'waitlist') await assertGameHasSpot(gameId)
+      const needsSpot = freshAttendance?.status !== 'waitlist'
+      if (needsSpot) await assertGameHasSpot(gameId)
+      // Attendance que passa a ocupar vaga com esta confirmação (desfeita se a lista estourar)
+      let takenAttendanceId: string | null = null
+      // Pendência de R$22 do avulso novo: só é criada depois de garantir a vaga, porque o
+      // jogador não consegue apagar pagamento (firestore.rules) se precisar desfazer
+      let pendingPaymentAttendanceId: string | null = null
 
       if (freshAttendance) {
         // Caso especial: player mudou de tipo (era avulso, agora é mensalista)
@@ -453,16 +426,19 @@ export default function GamesPage() {
             where('paid', '==', false)
           ))
           orphanedPay.docs.forEach(d => batch.delete(d.ref))
-          batch.set(doc(collection(db, 'attendances')), {
+          const newAttRef = doc(collection(db, 'attendances'))
+          batch.set(newAttRef, {
             game_id: gameId, user_id: user!.id, player_type: 'mensalista',
             status: isFull ? 'waitlist' : 'confirmed',
             confirmed_at: new Date().toISOString()
           })
+          if (needsSpot) takenAttendanceId = newAttRef.id
         } else {
           // Movendo da espera / declined para confirmado. Avulso antes de terça 13h volta
           // para a espera — firestore.rules recusa avulso se confirmando dentro da prioridade
           const nextStatus = playerType === 'avulso' && priorityOpen ? 'waitlist' : 'confirmed'
           batch.update(doc(db, 'attendances', freshAttendance.id), { status: nextStatus })
+          if (needsSpot) takenAttendanceId = freshAttendance.id
           if (playerType === 'avulso' && freshAttendance.status === 'waitlist' && !priorityOpen) {
             shouldNotifyAvulso = true
           }
@@ -475,16 +451,24 @@ export default function GamesPage() {
           game_id: gameId, user_id: user!.id, player_type: playerType,
           status, confirmed_at: new Date().toISOString()
         })
-        if (playerType === 'avulso') {
-          // attendance_id: firestore.rules só deixa o jogador apagar este pagamento
-          // no mesmo batch em que a attendance vira 'declined'
-          batch.set(doc(collection(db, 'payments')), {
-            user_id: user!.id, amount: avulsoJogoValue, type: 'jogo', attendance_id: attRef.id,
-            game_id: gameId, month: gameId, paid: false, created_at: new Date().toISOString()
-          })
-        }
+        takenAttendanceId = attRef.id
+        if (playerType === 'avulso') pendingPaymentAttendanceId = attRef.id
       }
       await batch.commit()
+
+      // Outra pessoa pegou a última vaga ao mesmo tempo → desfaz a própria entrada
+      if (takenAttendanceId && await isOverCapacity(gameId)) {
+        await updateDoc(doc(db, 'attendances', takenAttendanceId), { status: 'declined' })
+        throw new GameFullError()
+      }
+
+      if (pendingPaymentAttendanceId) {
+        // attendance_id liga a pendência à attendance do jogador (firestore.rules)
+        await addDoc(collection(db, 'payments'), {
+          user_id: user!.id, amount: avulsoJogoValue, type: 'jogo', attendance_id: pendingPaymentAttendanceId,
+          game_id: gameId, month: gameId, paid: false, created_at: new Date().toISOString()
+        })
+      }
 
       // Notifica avulso confirmado para lembrar de pagar
       if (shouldNotifyAvulso) {
@@ -622,18 +606,13 @@ export default function GamesPage() {
   })
 
   const addAvulso = useMutation({
-    mutationFn: async () => {
-      const userName = (user as any)?.name || (user as any)?.email || 'Usuário'
-      const name = avulsoName.trim()
-      await assertGameHasSpot(gameId)
-      await addDoc(collection(db, 'avulsos_temp'), {
+    mutationFn: async (name: string) => {
+      await addTempAvulso({
+        gameId,
         name,
         addedBy: user!.id,
-        addedByName: userName,
-        gameId,
-        createdAt: new Date().toISOString()
+        addedByName: user!.name || user!.email || 'Usuário'
       })
-
       // Times já escalados → avisa admins que precisam incluir o avulso em um time
       if (hasLineup) {
         await notifyAdminsLineupChanged(`Novo avulso temporário adicionado: ${name}. Rever escalação dos times.`)
@@ -641,7 +620,6 @@ export default function GamesPage() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['temp-avulsos', gameId] })
-      setAvulsoName('')
       setShowAvulsoSheet(false)
       toast.success('Avulso temporário adicionado!')
       // Times já escalados → leva direto pra escalação incluir o novo avulso em um time
@@ -660,21 +638,7 @@ export default function GamesPage() {
   })
 
   const removeAvulso = useMutation({
-    mutationFn: async (id: string) => {
-      // Tira do lineup antes de apagar o doc — senão o time fica com um `temp_<id>` órfão
-      const lineupId = `temp_${id}`
-      const inBlue = lineup.blue.includes(lineupId)
-      const inBlack = lineup.black.includes(lineupId)
-      if (inBlue || inBlack) {
-        // lineups só aceita escrita de admin (firestore.rules)
-        if (!isAdmin) throw new Error('avulso-escalado')
-        await updateDoc(doc(db, 'lineups', gameId), {
-          ...(inBlue && { blue: arrayRemove(lineupId) }),
-          ...(inBlack && { black: arrayRemove(lineupId) }),
-        })
-      }
-      await deleteDoc(doc(db, 'avulsos_temp', id))
-    },
+    mutationFn: (id: string) => removeTempAvulso({ id, gameId, isAdmin }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['temp-avulsos', gameId] })
       qc.invalidateQueries({ queryKey: ['lineup', gameId] })
@@ -682,9 +646,7 @@ export default function GamesPage() {
       setSelectedTempAvulso(null)
       toast.success('Avulso removido.')
     },
-    onError: (err) => toast.error(err instanceof Error && err.message === 'avulso-escalado'
-      ? 'Avulso já está escalado. Peça a um admin para remover.'
-      : 'Erro ao remover avulso')
+    onError: (err) => toast.error(err instanceof TempAvulsoEscaladoError ? err.message : 'Erro ao remover avulso')
   })
 
   const adminRemovePlayer = useMutation({
@@ -942,9 +904,10 @@ export default function GamesPage() {
           <div className="px-6 flex flex-col gap-2">
             {(activeTeam === 'blue' ? lineup.blue : lineup.black).map((uid) => {
               const att = confirmed.find(a => a.user_id === uid)
-              const tempAvulso = tempAvulsos.find(t => `temp_${t.id}` === uid)
+              const tempAvulso = tempAvulsos.find(t => tempAvulsoLineupId(t.id) === uid)
               const name = att?.profile?.name || att?.profile?.email || tempAvulso?.name || uid
               const photoURL = (att?.profile as any)?.photoURL
+              const canManageTemp = !!tempAvulso && (isAdmin || tempAvulso.addedBy === user?.id)
               return (
                 <div key={uid} className="flex items-center gap-3 px-4 py-4 rounded-3xl"
                   style={{ background: 'var(--color-surface-primary)' }}>
@@ -953,7 +916,13 @@ export default function GamesPage() {
                     {name}
                   </p>
                   {isAdmin && att && (
-                    <button onClick={() => setConfirmRemoveAttendance(att)}
+                    <button onClick={() => setConfirmRemoveAttendance(att)} aria-label={`Remover ${name}`}
+                      style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                      <X size={18} color="var(--color-fg-secondary)" />
+                    </button>
+                  )}
+                  {canManageTemp && (
+                    <button onClick={() => setSelectedTempAvulso(tempAvulso)} aria-label={`Remover ${name}`}
                       style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center', flexShrink: 0 }}>
                       <X size={18} color="var(--color-fg-secondary)" />
                     </button>
@@ -982,6 +951,12 @@ export default function GamesPage() {
                   <p className="flex-1" style={{ color: 'var(--color-item-fg)', fontFamily: 'var(--font-primary)', fontSize: 'var(--font-size-16)', fontWeight: 500 }}>
                     {t.name}
                   </p>
+                  {(isAdmin || t.addedBy === user?.id) && (
+                    <button onClick={() => setSelectedTempAvulso(t)} aria-label={`Remover ${t.name}`}
+                      style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                      <X size={18} color="var(--color-fg-secondary)" />
+                    </button>
+                  )}
                 </div>
               ))}
               {isAdmin && (
@@ -1142,10 +1117,9 @@ export default function GamesPage() {
           )}
           {(showAvulsoBtn || showAvulsoBtnLineup) && (
             <button onClick={() => setShowAvulsoSheet(true)}
-              disabled={isFull}
-              className="flex-1 py-4 font-medium transition-all active:scale-95 disabled:opacity-40"
+              className="flex-1 py-4 font-medium transition-all active:scale-95"
               style={{ background: 'var(--btn-primary-bg)', color: 'var(--btn-primary-fg)', borderRadius: 'var(--radius-pill)', fontFamily: 'var(--font-primary)', fontSize: 'var(--font-size-14)', fontWeight: 500 }}>
-              {isFull ? 'Lista cheia' : '+ Avulso Temp'}
+              + Avulso Temp
             </button>
           )}
         </div>
@@ -1226,15 +1200,14 @@ export default function GamesPage() {
           style={{ bottom: 'calc(var(--bottom-nav-height) + env(safe-area-inset-bottom))', zIndex: 50 }}>
           <button
             onClick={() => setShowAvulsoSheet(true)}
-            disabled={isFull}
-            className="w-full transition-all active:scale-95 disabled:opacity-40"
+            className="w-full transition-all active:scale-95"
             style={{
               height: 56, borderRadius: 9999,
               background: 'var(--btn-primary-bg)', color: 'var(--btn-primary-fg)',
               fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 'var(--font-size-16)',
-              border: 'none', cursor: isFull ? 'default' : 'pointer'
+              border: 'none', cursor: 'pointer'
             }}>
-            {isFull ? 'Lista cheia' : '+ Avulso Temp'}
+            + Avulso Temp
           </button>
         </div>
       )}
@@ -1246,8 +1219,8 @@ export default function GamesPage() {
             style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 60 }} />
           <div style={{
             position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 70,
-            background: 'white', borderRadius: '24px 24px 0 0',
-            padding: '24px 24px 40px', display: 'flex', flexDirection: 'column', gap: 16
+            background: 'var(--color-bg)', borderRadius: '24px 24px 0 0',
+            padding: '24px 24px calc(32px + env(safe-area-inset-bottom))', display: 'flex', flexDirection: 'column', gap: 16
           }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 'var(--font-size-16)', color: 'var(--color-fg-primary)' }}>
@@ -1277,18 +1250,24 @@ export default function GamesPage() {
                 </p>
               </div>
             </div>
-            <button
-              onClick={() => removeAvulso.mutate(selectedTempAvulso.id)}
-              disabled={removeAvulso.isPending}
-              className="w-full transition-all active:scale-95 disabled:opacity-40"
-              style={{
-                background: 'var(--color-danger)', border: 'none', cursor: 'pointer',
-                borderRadius: 'var(--radius-pill)', padding: '16px 24px',
-                fontFamily: 'var(--font-primary)', fontWeight: 500,
-                fontSize: 'var(--font-size-16)', color: 'white'
-              }}>
-              {removeAvulso.isPending ? 'Removendo...' : 'Excluir Avulso'}
-            </button>
+            {!isAdmin && lineupIds.has(tempAvulsoLineupId(selectedTempAvulso.id)) ? (
+              <p style={{ fontFamily: 'var(--font-primary)', fontSize: 'var(--font-size-14)', color: 'var(--color-fg-secondary)', lineHeight: 1.5 }}>
+                Este avulso já está escalado em um time. Peça a um admin para remover.
+              </p>
+            ) : (
+              <button
+                onClick={() => removeAvulso.mutate(selectedTempAvulso.id)}
+                disabled={removeAvulso.isPending}
+                className="w-full transition-all active:scale-95 disabled:opacity-40"
+                style={{
+                  background: 'var(--color-danger)', border: 'none', cursor: 'pointer',
+                  borderRadius: 'var(--radius-pill)', padding: '16px 24px',
+                  fontFamily: 'var(--font-primary)', fontWeight: 500,
+                  fontSize: 'var(--font-size-16)', color: 'white'
+                }}>
+                {removeAvulso.isPending ? 'Removendo...' : 'Excluir Avulso'}
+              </button>
+            )}
           </div>
         </>
       )}
@@ -1375,7 +1354,7 @@ export default function GamesPage() {
             </div>
 
             <p style={{ fontFamily: 'var(--font-primary)', fontSize: 14, color: 'var(--color-fg-secondary)', lineHeight: 1.5 }}>
-              Confirme sua ausência ou convide um avulso temporário pra puxar sua vaga.
+              Confirme sua ausência ou convide um avulso temporário para jogar também.
             </p>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1410,50 +1389,11 @@ export default function GamesPage() {
 
       {/* Bottom sheet — Avulso Temporário */}
       {showAvulsoSheet && (
-        <>
-          <div onClick={() => { setShowAvulsoSheet(false); setAvulsoName('') }}
-            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 60 }} />
-          <div style={{
-            position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 70,
-            background: 'white', borderRadius: '24px 24px 0 0',
-            padding: '24px 24px 40px', display: 'flex', flexDirection: 'column', gap: 24
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 16, color: 'var(--color-fg-primary)' }}>
-                Adicionar Avulso Temporário
-              </p>
-              <button onClick={() => { setShowAvulsoSheet(false); setAvulsoName('') }}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center' }}>
-                <X size={20} color="var(--color-fg-secondary)" />
-              </button>
-            </div>
-            <input
-              type="text"
-              placeholder="Nome do jogador"
-              value={avulsoName}
-              onChange={e => setAvulsoName(e.target.value)}
-              style={{
-                width: '100%', height: 56, borderRadius: 9999,
-                background: 'var(--color-surface-primary)', border: 'none',
-                padding: '0 24px', fontFamily: 'var(--font-primary)', fontSize: 16,
-                color: 'var(--color-fg-primary)', outline: 'none', boxSizing: 'border-box'
-              }}
-            />
-            <button
-              onClick={() => addAvulso.mutate()}
-              disabled={!avulsoName.trim() || addAvulso.isPending || isFull}
-              className="transition-all active:scale-95 disabled:opacity-40"
-              style={{
-                width: '100%', height: 56, borderRadius: 9999,
-                background: avulsoName.trim() ? 'var(--btn-primary-bg)' : 'var(--color-surface-secondary)',
-                color: avulsoName.trim() ? 'var(--btn-primary-fg)' : 'var(--color-fg-secondary)',
-                fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 16,
-                border: 'none', cursor: avulsoName.trim() ? 'pointer' : 'default'
-              }}>
-              {addAvulso.isPending ? 'Adicionando...' : 'Adicionar'}
-            </button>
-          </div>
-        </>
+        <AvulsoTempSheet
+          onClose={() => setShowAvulsoSheet(false)}
+          onSubmit={name => addAvulso.mutate(name)}
+          isPending={addAvulso.isPending}
+        />
       )}
     </div>
   )
