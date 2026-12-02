@@ -12,6 +12,7 @@ import { useLockBodyScroll } from '../lib/useLockBodyScroll'
 import { toast } from 'sonner'
 import { useNavigate } from 'react-router-dom'
 import type { Payment, Profile } from '../types'
+import { fetchCaixinhaConfig, DEFAULT_CAIXINHA_CONFIG, MIN_JOGADORES_JOGO, GOLEIRO_AUTO_DESDE, CDI_AUTO_DESDE } from '../lib/caixinhaConfig'
 
 /**
  * "Modo Chinelinho — Mais que 1 mês": o jogador escolheu a opção indefinida no
@@ -67,35 +68,6 @@ async function fetchPayments(): Promise<Payment[]> {
     const player = players[data.user_id] ?? {}
     return { id: d.id, ...data, profile: { id: data.user_id, name: player.name, email: player.email } } as Payment
   }).sort((a, b) => b.month.localeCompare(a.month))
-}
-
-interface CaixinhaConfig {
-  quadraCost: number
-  extrasCost: number
-  mensalistaValue: number
-  avulsoValue: number
-  saldoInicial: number
-  goleiroCost: number
-  autoGoleiro_since: string | null
-  autoCdi_since: string | null
-  setupConcluido: boolean
-}
-
-async function fetchConfig(): Promise<CaixinhaConfig> {
-  const snap = await getDoc(doc(db, 'config', 'caixinha'))
-  if (!snap.exists()) return { quadraCost: 760, extrasCost: 0, mensalistaValue: 80, avulsoValue: 22, saldoInicial: 1082, goleiroCost: 90, autoGoleiro_since: null, autoCdi_since: null, setupConcluido: false }
-  const d = snap.data()
-  return {
-    quadraCost: d.quadraCost ?? 760,
-    extrasCost: d.extrasCost ?? 0,
-    mensalistaValue: d.mensalistaValue ?? 80,
-    avulsoValue: d.avulsoValue ?? 22,
-    saldoInicial: (typeof d.saldoInicial === 'number' && !isNaN(d.saldoInicial)) ? d.saldoInicial : 1082,
-    goleiroCost: d.goleiroCost ?? 90,
-    autoGoleiro_since: d.autoGoleiro_since ?? null,
-    autoCdi_since: d.autoCdi_since ?? null,
-    setupConcluido: d.setupConcluido ?? false,
-  }
 }
 
 async function fetchPendingRequests(): Promise<any[]> {
@@ -195,8 +167,7 @@ export async function saveCaixinhaSummary() {
   ])
 
   const cfg = configSnap.exists() ? configSnap.data() : {}
-  const quadraCost: number = cfg.quadraCost ?? 760
-  const extrasCost: number = cfg.extrasCost ?? 320
+  const quadraCost: number = safe(cfg.quadraCost) || DEFAULT_CAIXINHA_CONFIG.quadraCost
   const avulsoValue: number = cfg.avulsoValue ?? 22
   const mensalistaValue: number = cfg.mensalistaValue ?? 80
   const saldoInicial: number = safe(cfg.saldoInicial) || 1082
@@ -255,7 +226,7 @@ export async function saveCaixinhaSummary() {
   const mensalistaPending = mensalistaPendingFromPayments + mensalistaPendingFromRequests + mensalistaPendingSemRegistro
 
   await setDoc(doc(db, 'config', 'caixinha-summary'), {
-    saldoTotal, quadraCost, extrasCost,
+    saldoTotal, quadraCost,
     mensalistaPaid, mensalistaPending,
     avulsoPaid, avulsoPending,
     updatedAt: new Date().toISOString()
@@ -263,14 +234,15 @@ export async function saveCaixinhaSummary() {
 }
 
 /**
- * Auto-débito mensal: se hoje >= dia 6 e ainda não existe despesa auto-gerada
- * para o mês atual, cria uma com quadraCost + extrasCost.
+ * Auto-débito mensal da quadra: se hoje >= dia 6 e ainda não existe a despesa
+ * auto-gerada da quadra para o mês atual, cria uma com quadraCost.
+ * Despesas extras não entram aqui — o admin lança à mão (bottom sheet do cifrão).
  *
  * Usa where('auto', '==', true) para diferenciar despesas geradas automaticamente
  * de custos extras manuais — assim um custo extra adicionado antes do dia 6 nunca
  * bloqueia o auto-débito mensal.
  */
-export async function autoDebitarDespesaMensal(quadraCost: number, extrasCost: number) {
+export async function autoDebitarDespesaMensal(quadraCost: number) {
   const today = new Date()
   if (today.getDate() < 6) return
   const month = format(today, 'yyyy-MM')
@@ -281,16 +253,14 @@ export async function autoDebitarDespesaMensal(quadraCost: number, extrasCost: n
     where('auto', '==', true)
   )
   const snap = await getDocs(q)
-  if (!snap.empty) return
-  const total = quadraCost + (extrasCost > 0 ? extrasCost : 0)
-  const description = extrasCost > 0
-    ? `Despesas ${month} (Quadra R$${quadraCost} + Extras R$${extrasCost})`
-    : `Despesas ${month} (Quadra R$${quadraCost})`
+  // Goleiro também é despesa auto — só a da quadra (sem auto_type) conta aqui
+  if (snap.docs.some(d => !d.data().auto_type)) return
+  if (!(quadraCost > 0)) return
   await addDoc(collection(db, 'payments'), {
     type: 'despesa',
-    amount: total,
+    amount: quadraCost,
     month,
-    description,
+    description: `Quadra ${month}`,
     paid: true,
     created_at: today.toISOString(),
     auto: true
@@ -298,69 +268,36 @@ export async function autoDebitarDespesaMensal(quadraCost: number, extrasCost: n
 }
 
 /**
- * Remove despesas auto-geradas retroativamente de forma incorreta pelo bug da versão
- * anterior. Identifica registros com auto=true criados em meses anteriores ao atual
- * que já possuíam uma despesa manual — ou seja, duplicatas.
- * Roda uma única vez quando o admin abre a página logo após o deploy do fix.
+ * Auto-débito do goleiro: cada jogo passado (>= GOLEIRO_AUTO_DESDE) com pelo menos
+ * MIN_JOGADORES_JOGO confirmados — mensalistas, avulsos ou avulsos temporários — teve
+ * jogo, então debita R$goleiroCost (uma vez por jogo).
  */
-export async function cleanupRetroativeAutoDebitos() {
-  const currentMonth = format(new Date(), 'yyyy-MM')
-  const snap = await getDocs(
-    query(collection(db, 'payments'), where('type', '==', 'despesa'), where('auto', '==', true))
-  )
-  // Separa por mês: auto-geradas anteriores ao mês atual
-  const pastAutoByMonth = new Map<string, typeof snap.docs>()
-  for (const d of snap.docs) {
-    const month = (d.data().month as string)?.substring(0, 7)
-    if (!month || month >= currentMonth) continue
-    if (!pastAutoByMonth.has(month)) pastAutoByMonth.set(month, [])
-    pastAutoByMonth.get(month)!.push(d)
-  }
-  if (pastAutoByMonth.size === 0) return
-
-  // Para cada mês com despesa auto, verifica se há também uma despesa manual
-  const allDespesasSnap = await getDocs(
-    query(collection(db, 'payments'), where('type', '==', 'despesa'))
-  )
-  const manualDespesaMonths = new Set(
-    allDespesasSnap.docs
-      .filter(d => !d.data().auto)
-      .map(d => (d.data().month as string)?.substring(0, 7))
-      .filter(Boolean)
-  )
-
-  // Deleta despesas auto de meses que já tinham uma despesa manual (duplicatas)
-  const toDelete = []
-  for (const [month, docs] of pastAutoByMonth) {
-    if (manualDespesaMonths.has(month)) {
-      toDelete.push(...docs)
-    }
-  }
-  if (toDelete.length > 0) {
-    await Promise.all(toDelete.map(d => deleteDoc(d.ref)))
-  }
-}
-
-/**
- * Auto-débito do goleiro: para cada quarta-feira passada (>= autoGoleiro_since) com
- * pelo menos 8 confirmações, cria despesa R$goleiroCost se ainda não existir.
- */
-export async function autoDebitarGoleiro(goleiroCost: number, since: string) {
+export async function autoDebitarGoleiro(goleiroCost: number) {
+  if (!(goleiroCost > 0)) return
   const todayStr = format(new Date(), 'yyyy-MM-dd')
-  const attendancesSnap = await getDocs(
-    query(collection(db, 'attendances'), where('status', '==', 'confirmed'))
-  )
+  const isGameToCount = (gid: unknown): gid is string =>
+    typeof gid === 'string' && gid >= GOLEIRO_AUTO_DESDE && gid < todayStr
+  const [attendancesSnap, tempsSnap] = await Promise.all([
+    getDocs(query(collection(db, 'attendances'), where('status', '==', 'confirmed'))),
+    getDocs(collection(db, 'avulsos_temp'))
+  ])
   const counts = new Map<string, number>()
   for (const d of attendancesSnap.docs) {
-    const gid = d.data().game_id as string
-    if (gid && gid < todayStr && gid >= since) counts.set(gid, (counts.get(gid) ?? 0) + 1)
+    const gid = d.data().game_id
+    if (isGameToCount(gid)) counts.set(gid, (counts.get(gid) ?? 0) + 1)
+  }
+  for (const d of tempsSnap.docs) {
+    const gid = d.data().gameId
+    if (isGameToCount(gid)) counts.set(gid, (counts.get(gid) ?? 0) + 1)
   }
   if (counts.size === 0) return
   const goleiroSnap = await getDocs(
     query(collection(db, 'payments'), where('auto_type', '==', 'goleiro'))
   )
   const paidGames = new Set(goleiroSnap.docs.map(d => d.data().game_id as string))
-  const toCharge = [...counts.entries()].filter(([gid, n]) => n >= 8 && !paidGames.has(gid)).map(([gid]) => gid)
+  const toCharge = [...counts.entries()]
+    .filter(([gid, n]) => n >= MIN_JOGADORES_JOGO && !paidGames.has(gid))
+    .map(([gid]) => gid)
   if (toCharge.length === 0) return
   await Promise.all(toCharge.map(gid => addDoc(collection(db, 'payments'), {
     type: 'despesa', amount: goleiroCost,
@@ -372,25 +309,34 @@ export async function autoDebitarGoleiro(goleiroCost: number, since: string) {
 
 /**
  * Rendimento CDI: no dia 5+ de cada mês, busca o CDI acumulado do mês anterior
- * na API do BCB e cria uma renda de 105% CDI se ainda não existir para aquele mês.
+ * na API do BCB e lança uma renda de 105% CDI sobre o saldo do fim daquele mês,
+ * se ainda não existir. Rendimento só soma ao caixa.
  */
-export async function autoRendimentoCDI(since: string) {
+export async function autoRendimentoCDI() {
   const today = new Date()
   if (today.getDate() < 5) return
   const currentMonth = format(today, 'yyyy-MM')
   const prevMonth = format(subMonths(today, 1), 'yyyy-MM')
-  if (prevMonth < since) return
-  const cdiSnap = await getDocs(
-    query(collection(db, 'payments'), where('auto_type', '==', 'cdi'))
+  if (prevMonth < CDI_AUTO_DESDE) return
+  const rendaSnap = await getDocs(
+    query(collection(db, 'payments'), where('type', '==', 'renda'))
   )
-  const alreadyApplied = cdiSnap.docs.some(d => (d.data().month as string)?.substring(0, 7) === prevMonth)
+  // Considera também um CDI lançado à mão pelo antigo atalho "📈 CDI"
+  const alreadyApplied = rendaSnap.docs.some(d => {
+    const r = d.data()
+    return (r.auto_type === 'cdi' && (r.month as string)?.substring(0, 7) === prevMonth)
+      || (typeof r.description === 'string' && r.description.startsWith(`Rendimento CDI ${prevMonth}`))
+  })
   if (alreadyApplied) return
   let cdiRate: number
   try {
-    const res = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.4389/dados/ultimos/2?formato=json')
+    // Série 4391 = CDI acumulado no mês (%). A 4389 é a taxa anualizada e renderia ~12x o real
+    const res = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.4391/dados/ultimos/3?formato=json')
     if (!res.ok) return
     const data = await res.json() as Array<{ data: string; valor: string }>
-    const entry = data.find(d => { const [, mm, yyyy] = d.data.split('/'); return `${yyyy}-${mm}` === prevMonth }) ?? data[data.length - 1]
+    // Só aplica com o valor do próprio mês — se o BCB ainda não publicou, tenta de novo depois
+    const entry = data.find(d => { const [, mm, yyyy] = d.data.split('/'); return `${yyyy}-${mm}` === prevMonth })
+    if (!entry) return
     cdiRate = parseFloat(entry.valor) / 100
   } catch { return }
   if (!cdiRate || cdiRate <= 0) return
@@ -417,7 +363,7 @@ export async function autoRendimentoCDI(since: string) {
   })
 }
 
-type EditField = 'quadra' | 'extras' | 'mensalista' | 'avulso' | 'goleiro' | null
+type EditField = 'quadra' | 'mensalista' | 'avulso' | 'goleiro' | null
 
 export default function CaixinhaPage() {
   const qc = useQueryClient()
@@ -433,7 +379,7 @@ export default function CaixinhaPage() {
   const chinelinhoLongTermIds = new Set(
     players.filter(p => (p as any).player_type === 'mensalista' && isChinelinhoLongTerm(p)).map(p => p.id)
   )
-  const { data: config } = useQuery({ queryKey: ['caixinha-config'], queryFn: fetchConfig })
+  const { data: config } = useQuery({ queryKey: ['caixinha-config'], queryFn: fetchCaixinhaConfig })
   const { data: pendingRequests = [] } = useQuery({
     queryKey: ['pending-requests'],
     queryFn: fetchPendingRequests,
@@ -494,35 +440,25 @@ export default function CaixinhaPage() {
     refetchInterval: 30000
   })
 
-  // Migração: persiste saldoInicial no Firestore se ainda não existe
+  // Quadra (mensal) + goleiro (por jogo) + CDI (mensal): roda toda vez que admin abre a página
   useEffect(() => {
     if (!isAdmin || !config) return
-    if ((config as any).saldoInicial === undefined) {
-      setDoc(doc(db, 'config', 'caixinha'), { saldoInicial: 1082 }, { merge: true })
-    }
-  }, [isAdmin, config])
-
-  // Auto-débito mensal + goleiro + CDI: roda toda vez que admin abre a página
-  useEffect(() => {
-    if (!isAdmin || !config) return
-    cleanupRetroativeAutoDebitos().then(async () => {
-      await autoDebitarDespesaMensal(config.quadraCost, config.extrasCost)
-      if (config.autoGoleiro_since) await autoDebitarGoleiro(config.goleiroCost, config.autoGoleiro_since)
-      if (config.autoCdi_since) await autoRendimentoCDI(config.autoCdi_since)
+    ;(async () => {
+      await autoDebitarDespesaMensal(config.quadraCost)
+      await autoDebitarGoleiro(config.goleiroCost)
+      await autoRendimentoCDI()
       await saveCaixinhaSummary()
       qc.invalidateQueries({ queryKey: ['payments'] })
       qc.invalidateQueries({ queryKey: ['caixinha-summary'] })
-    })
+    })().catch(err => console.error('Automação do caixinha falhou', err))
   }, [isAdmin, !!config])
 
   const [showExtraSheet, setShowExtraSheet] = useState(false)
-  const [extraTipo, setExtraTipo] = useState<'custo' | 'renda'>('custo')
   const [extraNome, setExtraNome] = useState('')
   const [extraValor, setExtraValor] = useState('')
-  const [showSetupSheet, setShowSetupSheet] = useState(false)
-  useLockBodyScroll(showExtraSheet || showSetupSheet)
+  useLockBodyScroll(showExtraSheet)
 
-  const closeExtraSheet = () => { setShowExtraSheet(false); setExtraNome(''); setExtraValor(''); setExtraTipo('custo') }
+  const closeExtraSheet = () => { setShowExtraSheet(false); setExtraNome(''); setExtraValor('') }
 
   const addExtra = useMutation({
     mutationFn: async () => {
@@ -530,7 +466,7 @@ export default function CaixinhaPage() {
       if (!extraNome.trim() || isNaN(valor) || valor <= 0) throw new Error('Dados inválidos')
       const month = format(new Date(), 'yyyy-MM')
       await addDoc(collection(db, 'payments'), {
-        type: extraTipo === 'custo' ? 'despesa' : 'renda',
+        type: 'despesa',
         amount: valor,
         description: extraNome.trim(),
         month,
@@ -541,10 +477,10 @@ export default function CaixinhaPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['payments'] })
       saveCaixinhaSummary().then(() => qc.invalidateQueries({ queryKey: ['caixinha-summary'] }))
-      toast.success(extraTipo === 'custo' ? 'Custo extra adicionado!' : 'Renda extra adicionada!')
+      toast.success('Despesa adicionada!')
       closeExtraSheet()
     },
-    onError: () => toast.error('Erro ao adicionar extra.'),
+    onError: () => toast.error('Erro ao adicionar despesa.'),
   })
 
   const [pixCopied, setPixCopied] = useState(false)
@@ -578,123 +514,10 @@ export default function CaixinhaPage() {
     setEditValue(String(currentValue))
   }
 
-  // Setup inicial: cria registros históricos de novembro e calibra o saldoInicial
-  const setupInicial = useMutation({
-    mutationFn: async () => {
-      const today = format(new Date(), 'yyyy-MM-dd')
-      const currentMonth = format(new Date(), 'yyyy-MM')
-      const avulsoVal = config?.avulsoValue ?? 22
-      const mensalistaVal = config?.mensalistaValue ?? 80
-      const goleiroCost = config?.goleiroCost ?? 90
-
-      // 1. Busca jogadores ativos
-      const playersSnap = await getDocs(collection(db, 'players'))
-      const allPlayers = playersSnap.docs.map(d => ({ id: d.id, ...d.data() }) as any)
-      const activePlayers = allPlayers.filter((p: any) => p.active)
-
-      // 2. Busca confirmações de presença passadas em novembro/2026
-      const attendancesSnap = await getDocs(
-        query(collection(db, 'attendances'), where('status', '==', 'confirmed'))
-      )
-      const avulsoIds = new Set(activePlayers.filter((p: any) => p.player_type === 'avulso').map((p: any) => p.id))
-      // Avulsos confirmados em jogos de novembro antes de hoje
-      const pastNovAttendances = attendancesSnap.docs
-        .map(d => d.data())
-        .filter(a => { const gid = a.game_id as string; return gid && gid.startsWith('2026-11') && gid < today && avulsoIds.has(a.user_id) })
-      // Deduplica: 1 jogo pago por usuário por game_id
-      const seenJogos = new Set<string>()
-      const uniqueAttendances = pastNovAttendances.filter(a => {
-        const key = `${a.user_id}:${a.game_id}`
-        if (seenJogos.has(key)) return false
-        seenJogos.add(key); return true
-      })
-
-      // 3. Guto e George → jogo de hoje pendente
-      const guto = activePlayers.find((p: any) => p.name?.toLowerCase().includes('guto'))
-      const george = activePlayers.find((p: any) => p.name?.toLowerCase().includes('george'))
-      const todayGameId = getGameId(getNextWednesday())
-
-      // 4. Remove despesa manual de R$360 de goleiro (se existir)
-      const despesasSnap = await getDocs(
-        query(collection(db, 'payments'), where('type', '==', 'despesa'), where('amount', '==', 360))
-      )
-      await Promise.all(despesasSnap.docs.filter(d => !d.data().auto).map(d => deleteDoc(d.ref)))
-
-      const now = new Date().toISOString()
-
-      // 5. Cria mensalidade paga de novembro para cada mensalista ativo
-      const mensalistas = activePlayers.filter((p: any) => p.player_type === 'mensalista' && !isChinelinhoLongTerm(p))
-      // Evita duplicatas: verifica quais já têm mensalidade criada para este mês
-      const existingMensSnap = await getDocs(
-        query(collection(db, 'payments'), where('type', '==', 'mensalidade'), where('month', '==', currentMonth))
-      )
-      const existingMensIds = new Set(existingMensSnap.docs.map(d => d.data().user_id as string))
-      const mensalidadesNovamente = mensalistas.filter((p: any) => !existingMensIds.has(p.id))
-
-      // 6. Cria jogo pago para cada avulso confirmado em jogos passados de novembro
-      // Evita duplicatas: verifica quais já têm jogo criado para o mesmo game_id
-      const existingJogosSnap = await getDocs(
-        query(collection(db, 'payments'), where('type', '==', 'jogo'), where('month', '==', currentMonth))
-      )
-      const existingJogoKeys = new Set(existingJogosSnap.docs.map(d => `${d.data().user_id}:${d.data().game_id}`))
-      const novosJogos = uniqueAttendances.filter(a => !existingJogoKeys.has(`${a.user_id}:${a.game_id}`))
-
-      await Promise.all([
-        ...mensalidadesNovamente.map((p: any) => addDoc(collection(db, 'payments'), {
-          user_id: p.id, amount: mensalistaVal, type: 'mensalidade',
-          month: currentMonth, paid: true, paid_at: now, created_at: now,
-        })),
-        ...novosJogos.map(a => addDoc(collection(db, 'payments'), {
-          user_id: a.user_id, amount: avulsoVal, type: 'jogo',
-          game_id: a.game_id, month: (a.game_id as string).substring(0, 7),
-          paid: true, paid_at: now, created_at: now,
-        })),
-        ...[guto, george].filter(Boolean).map((p: any) => {
-          const alreadyHas = existingJogoKeys.has(`${p.id}:${todayGameId}`)
-          if (alreadyHas) return Promise.resolve()
-          return addDoc(collection(db, 'payments'), {
-            user_id: p.id, amount: avulsoVal, type: 'jogo',
-            game_id: todayGameId, month: todayGameId.substring(0, 7),
-            paid: false, created_at: now,
-          })
-        }),
-      ])
-
-      // 7. Recalcula saldoInicial para bater exatamente em R$2360,46
-      // Fórmula: saldoInicial = R$2360,46 - (pago_mensalistas + pago_avulsos + rendas - despesas)
-      const allPaymentsSnap = await getDocs(collection(db, 'payments'))
-      const pmts = allPaymentsSnap.docs.map(d => d.data())
-      const net =
-        pmts.filter(p => p.type === 'jogo' && p.paid).reduce((s, p) => s + safe(p.amount), 0)
-        + pmts.filter(p => p.type === 'mensalidade' && p.paid).reduce((s, p) => s + safe(p.amount), 0)
-        + pmts.filter(p => p.type === 'renda').reduce((s, p) => s + safe(p.amount), 0)
-        - pmts.filter(p => p.type === 'despesa').reduce((s, p) => s + safe(p.amount), 0)
-      const newSaldoInicial = parseFloat((2360.46 - net).toFixed(2))
-
-      await setDoc(doc(db, 'config', 'caixinha'), {
-        saldoInicial: newSaldoInicial,
-        goleiroCost,
-        autoGoleiro_since: today,
-        autoCdi_since: currentMonth,
-        setupConcluido: true,
-      }, { merge: true })
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['payments'] })
-      qc.invalidateQueries({ queryKey: ['caixinha-config'] })
-      qc.invalidateQueries({ queryKey: ['caixinha-summary'] })
-      qc.invalidateQueries({ queryKey: ['pending-requests'] })
-      saveCaixinhaSummary().then(() => qc.invalidateQueries({ queryKey: ['caixinha-summary'] }))
-      setShowSetupSheet(false)
-      toast.success('Setup concluído! Saldo base: R$ 2.360,46')
-    },
-    onError: (err) => { console.error(err); toast.error('Erro no setup inicial.') },
-  })
-
   const saveField = useMutation({
     mutationFn: async () => {
       const value = parseFloat(editValue) || 0
-      const fieldMap: Record<string, string> = { quadra: 'quadraCost', extras: 'extrasCost', mensalista: 'mensalistaValue', avulso: 'avulsoValue', goleiro: 'goleiroCost' }
+      const fieldMap: Record<string, string> = { quadra: 'quadraCost', mensalista: 'mensalistaValue', avulso: 'avulsoValue', goleiro: 'goleiroCost' }
       await setDoc(doc(db, 'config', 'caixinha'), { [fieldMap[editingField!]]: value }, { merge: true })
     },
     onSuccess: () => {
@@ -702,7 +525,8 @@ export default function CaixinhaPage() {
       saveCaixinhaSummary()
       toast.success('Valor atualizado!')
       setEditingField(null)
-    }
+    },
+    onError: () => toast.error('Erro ao salvar valor.')
   })
 
   const togglePaid = useMutation({
@@ -987,8 +811,7 @@ export default function CaixinhaPage() {
     .filter(p => (p as any).player_type === 'mensalista' && !usersComMensalidadeNoMes.has(p.id) && !usersComRequestMensalista.has(p.id) && !chinelinhoLongTermIds.has(p.id))
     .length * mensalistaValue
   const mensalistaPending = mensalistaPendingFromPayments + mensalistaPendingFromRequests + mensalistaPendingSemRegistro
-  const quadraCost = config?.quadraCost ?? 760
-  const extrasCost = config?.extrasCost ?? 320
+  const quadraCost = config?.quadraCost ?? DEFAULT_CAIXINHA_CONFIG.quadraCost
   const saldoInicial = config?.saldoInicial ?? 1082
   // Fórmula: saldoInicial + recebido + rendas − despesas
   const saldoTotal = saldoInicial + avulsoPaid + mensalistaPaid + totalRendas - totalDespesas
@@ -1082,7 +905,6 @@ export default function CaixinhaPage() {
           const summaryReady = isAdmin || s !== null
           const displaySaldo = summaryReady ? (s ? s.saldoTotal : saldoTotal) : null
           const displayQuadra = s ? s.quadraCost : quadraCost
-          const displayExtras = s ? s.extrasCost : extrasCost
           const displayMensalistaPaid = summaryReady ? (s ? s.mensalistaPaid : mensalistaPaid) : null
           const displayMensalistaPending = summaryReady ? (s ? s.mensalistaPending : mensalistaPending) : null
           const displayAvulsoPaid = summaryReady ? (s ? s.avulsoPaid : avulsoPaid) : null
@@ -1096,22 +918,10 @@ export default function CaixinhaPage() {
               </div>
               <div className="flex gap-5">
                 <div className="flex-1"><EditableRow field="quadra" label="Despesa Quadra" value={displayQuadra} /></div>
-                <div className="flex-1"><EditableRow field="extras" label="Despesas Extras" value={displayExtras} /></div>
-              </div>
-              {isAdmin && (
-                <div className="flex gap-5">
-                  <div className="flex-1"><EditableRow field="goleiro" label="Goleiro/Jogo" value={config?.goleiroCost ?? 90} /></div>
-                  <div className="flex-1" />
+                <div className="flex-1">
+                  {isAdmin && <EditableRow field="goleiro" label="Goleiro/Jogo" value={config?.goleiroCost ?? DEFAULT_CAIXINHA_CONFIG.goleiroCost} />}
                 </div>
-              )}
-              {isAdmin && !config?.setupConcluido && (
-                <button
-                  onClick={() => setShowSetupSheet(true)}
-                  style={{ width: '100%', height: 44, borderRadius: 9999, background: 'var(--btn-primary-bg)', color: 'var(--btn-primary-fg)', fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 14, border: 'none', cursor: 'pointer' }}
-                >
-                  ⚙️ Setup Inicial (rodar uma vez)
-                </button>
-              )}
+              </div>
               <div className="flex gap-5">
                 <div className="flex-1 flex flex-col gap-0.5">
                   <p style={{ color: 'var(--color-fg-primary)', fontFamily: 'var(--font-primary)', fontSize: 'var(--font-size-12)', lineHeight: '16px', fontWeight: 600 }}>Mensalista Recebido</p>
@@ -1558,55 +1368,18 @@ export default function CaixinhaPage() {
             {/* Header */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 16, color: 'var(--color-fg-primary)', lineHeight: 1 }}>
-                Extras
+                Adicionar despesa
               </p>
               <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 400, fontSize: 13, color: 'var(--color-fg-secondary)', lineHeight: 1.3 }}>
-                Defina o tipo e valor de extra.
+                Entra no extrato e é descontada do saldo do caixinha.
               </p>
-            </div>
-
-            {/* Atalhos */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 12, color: 'var(--color-fg-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Atalhos</p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  onClick={() => { setExtraTipo('custo'); setExtraNome('Goleiro'); setExtraValor(String(config?.goleiroCost ?? 90)) }}
-                  style={{ flex: 1, height: 44, borderRadius: 9999, background: 'var(--color-surface-primary)', border: 'none', cursor: 'pointer', fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 14, color: 'var(--color-fg-primary)' }}
-                >🥅 Goleiro</button>
-                <button
-                  onClick={() => { setExtraTipo('renda'); setExtraNome(`Rendimento CDI ${format(subMonths(new Date(), 1), 'yyyy-MM')}`); setExtraValor('') }}
-                  style={{ flex: 1, height: 44, borderRadius: 9999, background: 'var(--color-surface-primary)', border: 'none', cursor: 'pointer', fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 14, color: 'var(--color-fg-primary)' }}
-                >📈 CDI</button>
-              </div>
-            </div>
-
-            {/* Tipo: Custo / Renda */}
-            <div style={{ display: 'flex', gap: 8 }}>
-              {(['custo', 'renda'] as const).map(tipo => {
-                const selected = extraTipo === tipo
-                return (
-                  <button
-                    key={tipo}
-                    onClick={() => setExtraTipo(tipo)}
-                    style={{
-                      flex: 1, height: 48, borderRadius: 9999,
-                      background: selected ? 'var(--btn-primary-bg)' : 'var(--color-surface-primary)',
-                      color: selected ? 'var(--btn-primary-fg)' : 'var(--color-fg-secondary)',
-                      fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 15,
-                      border: 'none', cursor: 'pointer',
-                      transition: 'background 0.15s, color 0.15s',
-                    }}
-                  >
-                    {tipo === 'custo' ? 'Custo' : 'Renda'}
-                  </button>
-                )
-              })}
             </div>
 
             {/* Input Nome */}
             <input
               type="text"
-              placeholder="Nome"
+              placeholder="Descrição (ex: bolas novas)"
+              aria-label="Descrição da despesa"
               value={extraNome}
               onChange={e => setExtraNome(e.target.value)}
               style={{
@@ -1622,8 +1395,9 @@ export default function CaixinhaPage() {
             {/* Input Valor */}
             <input
               type="number"
-              inputMode="numeric"
-              placeholder="Valor"
+              inputMode="decimal"
+              placeholder="Valor (R$)"
+              aria-label="Valor da despesa"
               value={extraValor}
               onChange={e => setExtraValor(e.target.value)}
               style={{
@@ -1657,38 +1431,6 @@ export default function CaixinhaPage() {
                 </button>
               )
             })()}
-          </div>
-        </>
-      )}
-
-      {/* Bottom Sheet — Setup Inicial */}
-      {showSetupSheet && isAdmin && (
-        <>
-          <div onClick={() => setShowSetupSheet(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 60 }} />
-          <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 70, background: 'var(--color-bg)', borderRadius: '24px 24px 0 0', padding: '28px 24px calc(40px + env(safe-area-inset-bottom))', display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <div className="w-10 h-1 rounded-full mx-auto mb-2" style={{ background: 'var(--color-border)' }} />
-            <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 700, fontSize: 18, color: 'var(--color-fg-primary)' }}>⚙️ Setup Inicial</p>
-            <p style={{ fontFamily: 'var(--font-primary)', fontWeight: 400, fontSize: 14, color: 'var(--color-fg-secondary)', lineHeight: 1.6 }}>
-              Vai fazer o seguinte:{'\n\n'}
-              • Marcar todas as mensalidades de novembro como <strong>pagas</strong>{'\n'}
-              • Marcar jogos de avulsos de novembro como <strong>pagos</strong>{'\n'}
-              • Criar jogo <strong>pendente</strong> para Guto e George (hoje){'\n'}
-              • Ajustar saldo base para <strong>R$ 2.360,46</strong>{'\n'}
-              • Ativar automação de goleiro e CDI a partir de hoje
-            </p>
-            <button
-              onClick={() => setupInicial.mutate()}
-              disabled={setupInicial.isPending}
-              style={{ width: '100%', height: 56, borderRadius: 9999, background: 'var(--btn-primary-bg)', color: 'var(--btn-primary-fg)', fontFamily: 'var(--font-primary)', fontWeight: 600, fontSize: 16, border: 'none', cursor: 'pointer', opacity: setupInicial.isPending ? 0.5 : 1 }}
-            >
-              {setupInicial.isPending ? 'Configurando...' : 'Executar Setup'}
-            </button>
-            <button
-              onClick={() => setShowSetupSheet(false)}
-              style={{ width: '100%', height: 56, borderRadius: 9999, background: 'var(--color-surface-primary)', color: 'var(--color-fg-primary)', fontFamily: 'var(--font-primary)', fontWeight: 500, fontSize: 16, border: 'none', cursor: 'pointer' }}
-            >
-              Cancelar
-            </button>
           </div>
         </>
       )}
